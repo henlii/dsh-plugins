@@ -25,6 +25,7 @@ import { dirname } from "node:path";
 const AUTH_COOKIE = "dsh_mobile_auth";
 const AUTH_PATH = "/__mobile/auth";
 const UPSTREAM_COOKIE_PREFIX = "dsh-auth-";
+const PROXY_AUTH_HEADER = "x-dsh-web-auth-proxy";
 const COOKIE_MAX_AGE = 30 * 24 * 60 * 60;
 const MAX_FORM_BYTES = 4096;
 
@@ -103,10 +104,9 @@ function extractUpstreamAuthCookie(setCookieHeader) {
   return "";
 }
 
-// 剥离浏览器残留的旧 dsh-auth-*（dsh 只读取首个同名 cookie），再追加代理托管的值。
+// 剥离浏览器残留的旧 dsh-auth-*（dsh 只读取首个同名 cookie），按需追加代理托管的值。
 function mergeUpstreamCookie(rawCookie, upstreamCookie) {
   const existing = String(rawCookie ?? "");
-  if (upstreamCookie === "") return existing;
   const kept = [];
   for (const part of existing.split(";")) {
     const trimmed = part.trim();
@@ -116,7 +116,7 @@ function mergeUpstreamCookie(rawCookie, upstreamCookie) {
     if (name.startsWith(UPSTREAM_COOKIE_PREFIX)) continue;
     kept.push(trimmed);
   }
-  kept.push(upstreamCookie);
+  if (upstreamCookie !== "") kept.push(upstreamCookie);
   return kept.join("; ");
 }
 
@@ -189,6 +189,9 @@ function parseNext(raw) {
  * @param {() => string} [options.launchToken] 上游浏览器会话启动 token。
  * @param {(request: object) => number | undefined} [options.requestRejection]
  *   上游栅栏判定：传请求（头已按转发改写），回 401 表示需要启动 token。
+ * @param {() => ({ name: string, value: string } | null | undefined)} [options.upstreamAuthHeader]
+ *   dsh 0.3.0+ 内部鉴权头：提供时直接由代理注入给上游（宿主通过 connection.authentication
+ *   放行），不再走 0.2.x 的启动 token 换 cookie 流程。
  * @param {(html: string) => string} [options.inject] 额外的 HTML 注入（在 polyfill 之后）。
  * @param {(message: string) => void} [options.log]
  */
@@ -201,6 +204,7 @@ export function createMobileProxy(options) {
     secretFile,
     launchToken = () => "",
     requestRejection,
+    upstreamAuthHeader,
     inject = (html) => html,
     log = (message) => console.log(`dsh-mobile-proxy: ${message}`)
   } = options;
@@ -229,18 +233,43 @@ export function createMobileProxy(options) {
 
   const authorized = (req) => safeEqual(cookieValue(req.headers.cookie, AUTH_COOKIE), expectedNow());
 
-  const forwardHeaders = (req, keepUpgrade = false, managedCookie = "") => {
+  const readUpstreamAuthHeader = () => {
+    if (typeof upstreamAuthHeader !== "function") return null;
+    try {
+      const pair = upstreamAuthHeader();
+      if (pair !== null && typeof pair === "object" &&
+        typeof pair.name === "string" && pair.name.length > 0 &&
+        typeof pair.value === "string" && pair.value.length > 0) {
+        return { name: pair.name.toLowerCase(), value: pair.value };
+      }
+    } catch {
+      /* 读不到内部鉴权头时退回 cookie 换取路径 */
+    }
+    return null;
+  };
+
+  const forwardHeaders = (req, keepUpgrade = false, managedCookie = "", authHeader = null) => {
     const headers = { ...req.headers };
     for (const name of HOP_BY_HOP) {
       if (keepUpgrade && (name === "connection" || name === "upgrade")) continue;
       delete headers[name];
     }
+    // 剥离客户端可能夹带的内部代理鉴权头，防止外部伪造。
+    delete headers[PROXY_AUTH_HEADER];
+    if (authHeader !== null) delete headers[authHeader.name];
     const origin = authority();
     headers.host = origin;
     headers.origin = `http://${origin}`;
     if (typeof headers.referer === "string") headers.referer = `http://${origin}/`;
     headers["sec-fetch-site"] = "same-origin";
-    if (managedCookie !== "") {
+    if (authHeader !== null) {
+      headers[authHeader.name] = authHeader.value;
+      if (typeof headers.cookie === "string") {
+        const cleaned = mergeUpstreamCookie(headers.cookie, "");
+        if (cleaned === "") delete headers.cookie;
+        else headers.cookie = cleaned;
+      }
+    } else if (managedCookie !== "") {
       headers.cookie = mergeUpstreamCookie(headers.cookie, managedCookie);
     }
     return headers;
@@ -489,9 +518,9 @@ export function createMobileProxy(options) {
       const wantsHtmlResponse = wantsHtml(req);
       const canRetryMethod = req.method === "GET" || req.method === "HEAD";
 
-      const forwardHttp = (managedCookie, canRetry) => {
+      const forwardHttp = (managedCookie, canRetry, authHeader) => {
         if (clientAborted || res.writableEnded || res.destroyed) return;
-        const headers = forwardHeaders(req, false, managedCookie);
+        const headers = forwardHeaders(req, false, managedCookie, authHeader);
         if (wantsHtmlResponse) delete headers["accept-encoding"];
 
         let upstreamReq;
@@ -499,7 +528,7 @@ export function createMobileProxy(options) {
           upstreamReq = httpRequest(
             { host: upstream.host, port: upstream.port, method: req.method, path: target, headers },
             (upstreamRes) => {
-              if (upstreamRes.statusCode === 401) {
+              if (upstreamRes.statusCode === 401 && authHeader === null) {
                 let tokenAvailable = false;
                 try {
                   tokenAvailable = launchToken() !== "";
@@ -513,10 +542,10 @@ export function createMobileProxy(options) {
                     (refreshed) => {
                       if (clientAborted || res.writableEnded || res.destroyed) return;
                       if (refreshed !== "") {
-                        forwardHttp(refreshed, false);
+                        forwardHttp(refreshed, false, null);
                       } else {
                         invalidateUpstreamCookie(managedCookie);
-                        forwardHttp("", false);
+                        forwardHttp("", false, null);
                       }
                     },
                     () => {
@@ -590,9 +619,14 @@ export function createMobileProxy(options) {
         }
       };
 
+      const authHeader = readUpstreamAuthHeader();
+      if (authHeader !== null) {
+        forwardHttp("", false, authHeader);
+        return;
+      }
       const managedCookie = await ensureUpstreamCookie();
       if (clientAborted || req.destroyed || res.writableEnded || res.destroyed) return;
-      forwardHttp(managedCookie, canRetryMethod);
+      forwardHttp(managedCookie, canRetryMethod, null);
     } catch (error) {
       if (!res.headersSent && !res.writableEnded && !res.destroyed) {
         res.writeHead(502, { "content-type": "text/plain; charset=utf-8" });
@@ -627,7 +661,7 @@ export function createMobileProxy(options) {
       if (!upgraded) activeUpstreamReq?.destroy();
     });
 
-    const openUpstream = (managedCookie) => {
+    const openUpstream = (managedCookie, authHeader) => {
       if (socket.destroyed) return;
       let upstreamReq;
       try {
@@ -636,7 +670,7 @@ export function createMobileProxy(options) {
           port: upstream.port,
           method: req.method,
           path: req.url ?? "/",
-          headers: forwardHeaders(req, true, managedCookie)
+          headers: forwardHeaders(req, true, managedCookie, authHeader)
         });
       } catch {
         closeUpgradeSocket("HTTP/1.1 502 Bad Gateway\r\ncontent-length: 0\r\n\r\n");
@@ -693,13 +727,18 @@ export function createMobileProxy(options) {
       upstreamReq.end();
     };
 
+    const authHeader = readUpstreamAuthHeader();
+    if (authHeader !== null) {
+      openUpstream("", authHeader);
+      return;
+    }
     if (hasValidUpstreamCookie()) {
-      openUpstream(upstreamCookie);
+      openUpstream(upstreamCookie, null);
       return;
     }
     socket.pause();
     void ensureUpstreamCookie().then(
-      openUpstream,
+      (cookie) => openUpstream(cookie, null),
       () => closeUpgradeSocket("HTTP/1.1 502 Bad Gateway\r\ncontent-length: 0\r\n\r\n")
     );
   });

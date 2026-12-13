@@ -504,6 +504,120 @@ try {
   assert.match(String(unsetRes.headers.get("set-cookie")), /^dsh_mobile_auth=/);
   await unset.close();
 
+  // 17. dsh 0.3.0 upstreamAuthHeader 模式：HTTP 与 WS 均直接携带内部鉴权头，不触发 token 换取，
+  //     且客户端伪造的同名头会被剥离替换。
+  const secret030 = "internal-proxy-secret-030";
+  const seen030 = [];
+  const wsSeen030 = [];
+  const upstream030 = createServer((req, res) => {
+    seen030.push({ url: req.url, headers: req.headers });
+    if (req.headers["x-dsh-web-auth-proxy"] !== secret030) {
+      res.writeHead(401, { "content-type": "text/plain" });
+      res.end("unauthorized");
+      return;
+    }
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ ok: true }));
+  });
+  upstream030.on("upgrade", (req, socket, head) => {
+    wsSeen030.push({ url: req.url, headers: req.headers });
+    if (req.headers["x-dsh-web-auth-proxy"] !== secret030) {
+      socket.end("HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\n\r\n", () => socket.destroy());
+      return;
+    }
+    socket.write(
+      [
+        "HTTP/1.1 101 Switching Protocols",
+        "Upgrade: websocket",
+        "Connection: Upgrade",
+        "Sec-WebSocket-Accept: fake-accept",
+        "",
+        "",
+      ].join("\r\n")
+    );
+    if (head.length > 0) socket.write(Buffer.concat([Buffer.from("echo:"), head]));
+    socket.on("data", (chunk) => socket.write(Buffer.concat([Buffer.from("echo:"), chunk])));
+    socket.on("end", () => socket.end());
+    socket.on("error", () => socket.destroy());
+  });
+  await new Promise((resolve) => upstream030.listen(0, "127.0.0.1", resolve));
+  const upstream030Port = upstream030.address().port;
+
+  let tokenCalls030 = 0;
+  const proxy030 = createMobileProxy({
+    listenHost: "127.0.0.1",
+    port: 0,
+    upstream: { host: "127.0.0.1", port: upstream030Port },
+    password: "s3cret",
+    secretFile: join(secretDir, "secret-030"),
+    upstreamAuthHeader: () => ({ name: "x-dsh-web-auth-proxy", value: secret030 }),
+    launchToken: () => {
+      tokenCalls030 += 1;
+      return "should-not-be-used";
+    },
+  });
+  const addr030 = await proxy030.listen();
+  const base030 = `http://127.0.0.1:${addr030.port}`;
+  const login030 = await fetch(`${base030}/__mobile/auth`, {
+    method: "POST",
+    redirect: "manual",
+    headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: "password=s3cret",
+  });
+  const cookie030 = String(login030.headers.get("set-cookie")).split(";")[0];
+
+  const http030 = await fetch(`${base030}/api/test`, {
+    headers: {
+      cookie: `${cookie030}; dsh-auth-stale=OLD; keep=1`,
+      "x-dsh-web-auth-proxy": "spoofed-by-client"
+    },
+  });
+  assert.equal(http030.status, 200);
+  assert.equal(seen030[0].headers["x-dsh-web-auth-proxy"], secret030, "代理应剥离伪造头并注入真实内部头");
+  assert.ok(!String(seen030[0].headers.cookie ?? "").includes("dsh-auth-stale"), "0.3.0 内部头模式下也应剥离残留的旧 dsh-auth-* cookie");
+  assert.equal(firstCookie(seen030[0].headers.cookie, "keep"), "1", "无关 cookie 应保留");
+  assert.equal(tokenCalls030, 0, "0.3.0 内部鉴权头模式不应触发 launchToken");
+
+  const ws030 = await sendRawUpgrade(addr030.port, "/api/remote.mux", {
+    Cookie: cookie030,
+    "X-Dsh-Web-Auth-Proxy": "spoofed-ws",
+  });
+  assert.match(ws030.headText, /^HTTP\/1\.1 101 Switching Protocols/m);
+  assert.equal(ws030.echo, "echo:ping");
+  assert.equal(wsSeen030[0].headers["x-dsh-web-auth-proxy"], secret030, "WS 也应注入真实内部头");
+  assert.equal(tokenCalls030, 0, "WS 走内部鉴权头模式同样不应触发 launchToken");
+
+  await proxy030.close();
+
+  // 18. upstreamAuthHeader 未启用（0.2.x 模式）时，客户端伪造的 x-dsh-web-auth-proxy 也必须被剥离。
+  const stripProxy = createMobileProxy({
+    listenHost: "127.0.0.1",
+    port: 0,
+    upstream: { host: "127.0.0.1", port: upstreamPort },
+    password: "s3cret",
+    secretFile: join(secretDir, "secret-strip"),
+    launchToken: () => "tok-123",
+  });
+  const stripAddr = await stripProxy.listen();
+  const stripBase = `http://127.0.0.1:${stripAddr.port}`;
+  const stripLogin = await fetch(`${stripBase}/__mobile/auth`, {
+    method: "POST",
+    redirect: "manual",
+    headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: "password=s3cret",
+  });
+  const stripCookie = String(stripLogin.headers.get("set-cookie")).split(";")[0];
+  seen.length = 0;
+  const stripRes = await fetch(`${stripBase}/plain`, {
+    headers: { cookie: stripCookie, "x-dsh-web-auth-proxy": "spoofed-02x" },
+  });
+  assert.equal(stripRes.status, 200);
+  assert.equal(seen[0].headers["x-dsh-web-auth-proxy"], void 0, "未启用内部鉴权头时也必须剥离客户端伪造头");
+  await stripProxy.close();
+
+  upstream030.closeAllConnections?.();
+  await new Promise((resolve) => upstream030.close(resolve));
+
   upstream.closeAllConnections?.();
   await new Promise((resolve) => upstream.close(resolve));
   console.log("dsh-web-mobile proxy checks: OK");

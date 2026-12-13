@@ -478,6 +478,200 @@ assert.equal(r.body.passwordConfigured, false, "回环应报告未配置");
 r = await callApi("/api/auth/status", { peer: "192.0.2.9" });
 assert.equal(r.res.status, 503, "非回环在未配置密码时仍是 503");
 
+// ── dsh 0.3.0 适配：显式 /api/auth/* 路由策略、peer 透传、entry-url 与 connection.authentication ──
+assert.equal(EXACT.get("/api/auth/status")?.auth, "anonymous");
+assert.equal(EXACT.get("/api/auth/login")?.auth, "anonymous");
+assert.equal(EXACT.get("/api/auth/logout")?.auth, "anonymous");
+assert.equal(EXACT.get("/api/auth/password")?.auth, "required");
+assert.equal(EXACT.get("/api/auth/sessions")?.auth, "required");
+assert.equal(EXACT.get("/api/auth/sessions/revoke")?.auth, "required");
+
+// 3 参 HTTP handler (req, res, peer) 在回环与非回环已认证两条路径都必须透传 peer。
+const fakePeer = { id: "peer-owner-1", principal: { kind: "owner" } };
+let capturedHttpPeer = null;
+webServer.register({
+  kind: "exact",
+  path: "/api/dsh-030-peer-test",
+  auth: "required",
+  handler: async (req, res, peer) => {
+    capturedHttpPeer = peer;
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ ok: true }));
+  }
+});
+const peerReq = makeReq({ url: "/api/dsh-030-peer-test", peer: "127.0.0.1" });
+const peerRes = makeRes();
+await EXACT.get("/api/dsh-030-peer-test").handler(peerReq, peerRes, fakePeer);
+assert.equal(peerRes.status, 200);
+assert.equal(capturedHttpPeer, fakePeer, "0.3.0 回环 HTTP handler 的 peer 参数必须透传");
+
+// 非回环已登录分支的 HTTP peer 透传（先通过密码门登录）
+r = await callApi("/api/auth/login", { method: "POST", peer: "192.0.2.9", body: JSON.stringify({ password: "s3cret" }) });
+// 当前最后一次 apply 是未配置密码，另用独立 0.3.0 stub 验证非回环已认证 HTTP + WS 透传与 provider 全路径。
+const { createServer: createHttpServer } = await import("node:http");
+let capturedProxySecret = "";
+const stubUpstream030 = createHttpServer((req, res) => {
+  if (typeof req.headers["x-dsh-web-auth-proxy"] === "string") {
+    capturedProxySecret = req.headers["x-dsh-web-auth-proxy"];
+  }
+  res.writeHead(200, { "content-type": "text/plain" });
+  res.end("ok");
+});
+await new Promise((resolve) => stubUpstream030.listen(0, "127.0.0.1", resolve));
+const upstreamPort030 = stubUpstream030.address().port;
+const proxyPort030 = await freePort();
+
+let capturedUpgradePeer = null;
+const registeredUpgrades = [];
+const ws030 = {
+  host: "127.0.0.1",
+  port: upstreamPort030,
+  exact: new Map(),
+  prefixes: new Map(),
+  fallback: undefined,
+  register(route) {
+    this.exact.set(route.path, route);
+    return () => this.exact.delete(route.path);
+  },
+  registerUpgrade(route) {
+    registeredUpgrades.push(route);
+    return () => {};
+  },
+  registerFallback(handler) {
+    this.fallback = handler;
+    return () => {};
+  },
+  tapIndex() { return () => {}; }
+};
+const registeredProviders = [];
+let peerDisposed = false;
+let createdOwnerPeer = null;
+const conn030 = {
+  createPeer(opts) {
+    createdOwnerPeer = { id: "proxy-owner", principal: opts.principal, dispose() { peerDisposed = true; return Promise.resolve(); } };
+    return createdOwnerPeer;
+  }
+};
+const authRegistry030 = {
+  register(provider) {
+    registeredProviders.push(provider);
+    return () => {
+      const idx = registeredProviders.indexOf(provider);
+      if (idx !== -1) registeredProviders.splice(idx, 1);
+    };
+  }
+};
+const disposers030 = [];
+const ctx030 = {
+  get(name) {
+    if (name === "webServer") return ws030;
+    if (name === "connection") return conn030;
+    if (name === "connection.authentication") return authRegistry030;
+    return void 0;
+  },
+  inject(deps, cb) {
+    if (deps.includes("connection") && deps.includes("connection.authentication")) cb(ctx030);
+  },
+  emit(_subject, event, _baseUrl, entries) {
+    if (event === "webserver/entry-url" && Array.isArray(entries)) {
+      entries.push({ label: "bad", url: "http://[::invalid" });
+      entries.push({ label: "dsh web", url: "/?token=from-entry-url", open: true });
+    }
+  },
+  effect(fn) {
+    const off = fn();
+    if (typeof off === "function") disposers030.push(off);
+    return () => { if (typeof off === "function") off(); };
+  },
+  interval() { return () => {}; }
+};
+
+// mobile.enabled === false 时不应注册多余的 connection.authentication 提供方。
+plugin.apply(ctx030, { password: "s3cret", mobile: { enabled: false } });
+assert.equal(registeredProviders.length, 0, "关闭手机代理时不应注册内部鉴权提供方");
+for (const off of disposers030.splice(0)) off();
+
+// 启用手机代理后：注册提供方、真实代理请求注入内部头、provider 放行合法头（普通对象/Headers/绑定的本机 IP）并拒绝非本机或错头。
+plugin.apply(ctx030, { password: "s3cret", mobile: { enabled: true, host: "127.0.0.1", port: proxyPort030 } });
+assert.equal(registeredProviders.length, 1, "0.3.0 启用手机代理时应注册 connection.authentication 提供方");
+await new Promise((resolve) => setTimeout(resolve, 60));
+
+const pLogin = await fetch(`http://127.0.0.1:${proxyPort030}/__mobile/auth`, {
+  method: "POST",
+  redirect: "manual",
+  headers: { "content-type": "application/x-www-form-urlencoded" },
+  body: "password=s3cret"
+});
+const pCookie = String(pLogin.headers.get("set-cookie")).split(";")[0];
+const pProbe = await fetch(`http://127.0.0.1:${proxyPort030}/probe`, { headers: { cookie: pCookie } });
+assert.equal(pProbe.status, 200);
+assert.ok(capturedProxySecret.length >= 64, "代理应向下游发送 32 字节随机十六进制密钥");
+
+const provider = registeredProviders[0];
+assert.equal(provider.authenticate({ headers: {} }), void 0, "缺内部鉴权头应拒绝");
+assert.equal(provider.authenticate({ headers: { "x-dsh-web-auth-proxy": "wrong" } }), void 0, "错误密钥应拒绝");
+assert.equal(provider.authenticate({ headers: { "x-dsh-web-auth-proxy": capturedProxySecret } }), createdOwnerPeer, "合法普通对象头应返回 ownerPeer");
+assert.equal(provider.authenticate({ headers: new Headers({ "x-dsh-web-auth-proxy": capturedProxySecret }) }), createdOwnerPeer, "合法 Headers 对象应返回 ownerPeer");
+assert.equal(
+  provider.authenticate({ socket: { remoteAddress: "192.0.2.9" }, headers: { "x-dsh-web-auth-proxy": capturedProxySecret } }),
+  void 0,
+  "非本机回环且非绑定地址的 socket 应拒绝"
+);
+ws030.host = "100.99.31.9";
+assert.equal(
+  provider.authenticate({ socket: { remoteAddress: "::ffff:100.99.31.9" }, headers: { "x-dsh-web-auth-proxy": capturedProxySecret } }),
+  createdOwnerPeer,
+  "绑定非回环网卡 IP 时同网卡本机连接应放行"
+);
+ws030.host = "127.0.0.1";
+
+// 非回环已认证 HTTP 与 WS 均透传 peer。
+const login030Req = makeReq({ method: "POST", url: "/api/auth/login", peer: "192.0.2.9", body: JSON.stringify({ password: "s3cret" }) });
+const login030Res = makeRes();
+await ws030.exact.get("/api/auth/login").handler(login030Req, login030Res);
+assert.equal(login030Res.status, 200);
+const cookie030 = String(login030Res.headers["set-cookie"]).split(";")[0];
+
+let capturedLanHttpPeer = null;
+ws030.register({
+  kind: "exact",
+  path: "/api/dsh-030-lan-peer",
+  auth: "required",
+  handler: async (_req, res, peer) => {
+    capturedLanHttpPeer = peer;
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ ok: true }));
+  }
+});
+const lanPeerReq = makeReq({ url: "/api/dsh-030-lan-peer", peer: "192.0.2.9", headers: { cookie: cookie030, host: "192.0.2.9:3080" } });
+const lanPeerRes = makeRes();
+await ws030.exact.get("/api/dsh-030-lan-peer").handler(lanPeerReq, lanPeerRes, fakePeer);
+assert.equal(lanPeerRes.status, 200);
+assert.equal(capturedLanHttpPeer, fakePeer, "0.3.0 非回环已认证 HTTP handler 必须透传 peer");
+
+ws030.registerUpgrade({
+  path: "/api/remote.mux",
+  handler: (_req, _socket, _head, peer) => { capturedUpgradePeer = peer; }
+});
+registeredUpgrades[0].handler({ socket: { remoteAddress: "127.0.0.1" }, headers: {} }, {}, Buffer.alloc(0), fakePeer);
+assert.equal(capturedUpgradePeer, fakePeer, "0.3.0 回环 upgrade handler 的 peer 参数必须透传");
+capturedUpgradePeer = null;
+registeredUpgrades[0].handler({ socket: { remoteAddress: "192.0.2.9" }, headers: { cookie: cookie030, host: "192.0.2.9:3080" } }, {}, Buffer.alloc(0), fakePeer);
+assert.equal(capturedUpgradePeer, fakePeer, "0.3.0 非回环已认证 upgrade handler 的 peer 参数必须透传");
+
+// launchToken 回退 webserver/entry-url 事件（含跳过首条非法 URL 后读取第二条相对路径）。
+let seenFallbackUrl = "";
+ws030.registerFallback((req) => { seenFallbackUrl = req.url; });
+await ws030.fallback({ method: "GET", url: "/", socket: { remoteAddress: "192.0.2.9" }, headers: {} }, makeRes());
+assert.equal(seenFallbackUrl, "/?token=from-entry-url", "fallback 应通过 webserver/entry-url 事件提取启动 token");
+
+// 清理时应销毁 Peer、关闭代理并移除 provider。
+for (const off of disposers030) off();
+assert.equal(peerDisposed, true, "dispose 应释放 ownerPeer");
+assert.equal(registeredProviders.length, 0, "dispose 应卸载鉴权提供方");
+stubUpstream030.closeAllConnections?.();
+await new Promise((resolve) => stubUpstream030.close(resolve));
+
 for (const off of disposers) off();
 
 console.log("dsh-web-auth route checks: OK");

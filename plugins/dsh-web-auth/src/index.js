@@ -42,6 +42,7 @@ const inject = ["webServer", "timer"];
 const SETTINGS_DOCUMENT_ROUTE = "/api/dsh-web-auth/settings-document";
 const COOKIE_NAME = "dsh_web_auth";
 const AUTH_PREFIX = "/api/auth/";
+const PROXY_AUTH_HEADER = "x-dsh-web-auth-proxy";
 const LOOPBACK_PEERS = new Set(["127.0.0.1", "::1", "::ffff:127.0.0.1"]);
 
 // 跨平台默认配置目录：dsh 官方约定 DSH_HOME（默认 ~/.dsh），否则按平台惯例：
@@ -691,14 +692,14 @@ function apply(ctx, config) {
   const isTrustedLoopbackPath = (pathname) =>
     trustLoopbackPaths.some((prefix) => pathname === prefix || pathname.startsWith(`${prefix}/`));
 
-  const authorizeHttp = async (req, res, next) => {
+  const authorizeHttp = async (req, res, next, ...rest) => {
     const pathname = pathnameOf(req);
     if (pathname.startsWith(AUTH_PREFIX)) {
       await handleAuth(req, res);
       return;
     }
     if (isLoopbackPeer(req)) {
-      await next(req, res);
+      await next(req, res, ...rest);
       return;
     }
     if (resolvePassword().password === null) {
@@ -711,12 +712,12 @@ function apply(ctx, config) {
     }
     if (isTrustedLoopbackPath(pathname)) presentAsLoopback(req, res, port);
     else normalizePrivilegedRequest(req, port);
-    await next(req, res);
+    await next(req, res, ...rest);
   };
 
-  const authorizeUpgrade = (req, socket, head, next) => {
+  const authorizeUpgrade = (req, socket, head, next, ...rest) => {
     if (isLoopbackPeer(req)) {
-      next(req, socket, head);
+      next(req, socket, head, ...rest);
       return;
     }
     if (resolvePassword().password === null) {
@@ -728,11 +729,12 @@ function apply(ctx, config) {
       return;
     }
     normalizePrivilegedRequest(req, port);
-    next(req, socket, head);
+    next(req, socket, head, ...rest);
   };
 
   const isApiRoute = (route) => {
     const path = route && route.path;
+    if (typeof path === "string" && path.startsWith(AUTH_PREFIX)) return false;
     if (path === "/api" || (typeof path === "string" && path.startsWith("/api/"))) return true;
     // Third-party plugins sometimes register sensitive JSON routes outside
     // /api. `extraProtectedPaths` lets the deployment pull those behind the
@@ -755,25 +757,93 @@ function apply(ctx, config) {
   // that token, so the index request is rewritten to carry it once. The token
   // rotates every process start, so it is read live from the connection
   // service (older hosts without that method return empty and nothing changes).
+  const mobileOptions = cfg.mobile !== null && typeof cfg.mobile === "object" ? cfg.mobile : {};
+  const mobileEnabled = mobileOptions.enabled !== false;
+
+  const isLocalProxyPeer = (request) => {
+    if (!request || request.socket === void 0) return true;
+    if (isLoopbackPeer(request)) return true;
+    const rawPeer = peerAddress(request);
+    const peer = rawPeer.startsWith("::ffff:") ? rawPeer.slice(7) : rawPeer;
+    const bound = typeof webServer.host === "string" ? webServer.host : "";
+    return bound.length > 0 && peer === bound;
+  };
+
+  // dsh 0.3.0+ 提供 connection.authentication 标准化鉴权注册表。本插件的手机代理
+  // 在通过密码门后，向本机上游转发时携带进程内随机密钥头，由这里直接签发
+  // owner 身份 Peer，Web 与桌面端均可直通，不再依赖 token 交换。0.2.x 宿主没有
+  // 该服务，inject 回调不会触发，代理自动退回原有的启动 token 换 cookie 逻辑。
+  let proxyAuthSecret = "";
+  if (mobileEnabled && typeof ctx.inject === "function") {
+    ctx.inject(["connection", "connection.authentication"], (authCtx) => {
+      const conn = authCtx.get("connection");
+      const authRegistry = authCtx.get("connection.authentication");
+      if (conn === void 0 || typeof conn.createPeer !== "function") return;
+      if (authRegistry === void 0 || typeof authRegistry.register !== "function") return;
+      const secret = randomBytes(32).toString("hex");
+      const ownerPeer = conn.createPeer({ principal: { kind: "owner" } });
+      proxyAuthSecret = secret;
+      authCtx.effect(() => () => {
+        if (proxyAuthSecret === secret) proxyAuthSecret = "";
+        if (ownerPeer !== void 0 && typeof ownerPeer.dispose === "function") {
+          Promise.resolve(ownerPeer.dispose()).catch(() => {});
+        }
+      }, "dsh-web-auth: proxy owner peer");
+      authCtx.effect(() => authRegistry.register({
+        authenticate(request) {
+          if (!isLocalProxyPeer(request)) return void 0;
+          const headers = request && request.headers;
+          if (headers === void 0 || headers === null) return void 0;
+          const presented = typeof headers.get === "function"
+            ? headers.get(PROXY_AUTH_HEADER)
+            : headers[PROXY_AUTH_HEADER];
+          if (typeof presented !== "string" || presented.length === 0) return void 0;
+          return safeEqual(presented, secret) ? ownerPeer : void 0;
+        }
+      }), "dsh-web-auth: proxy authentication provider");
+    });
+  }
+
   let warnedNoToken = false;
+  const readEntryUrlToken = (baseUrl) => {
+    if (typeof ctx.emit !== "function") return "";
+    const entries = [];
+    try {
+      ctx.emit(webServer, "webserver/entry-url", baseUrl, entries);
+    } catch {
+      return "";
+    }
+    for (const entry of entries) {
+      if (entry === null || typeof entry !== "object" || typeof entry.url !== "string") continue;
+      try {
+        const token = new URL(entry.url, baseUrl).searchParams.get("token");
+        if (typeof token === "string" && token.length > 0) return token;
+      } catch {
+        continue;
+      }
+    }
+    return "";
+  };
   const launchToken = () => {
+    const baseUrl = `http://127.0.0.1:${String(webServer.port || port)}`;
     try {
       const connection = ctx.get("connection");
       const fn = connection?.authenticatedUrl;
-      if (typeof fn !== "function") {
-        // desktop profile（Electron 壳）没有可供第三方读取的会话签发入口：壳用自己的
-        // 签名 cookie 注入页面。代理拿不到启动 token，转发的根路径就会被宿主拒成 401
-        // "reopen the URL printed by dsh web"，远程访问只能改用 web profile。
-        if (!warnedNoToken) {
-          warnedNoToken = true;
-          console.warn(
-            "dsh-web-auth: 宿主未提供 connection.authenticatedUrl —— 手机入口无法为浏览器换发会话 cookie（desktop 壳的授权是私有的，远程访问请改用 web profile）"
-          );
-        }
-        return "";
+      if (typeof fn === "function") {
+        const url = new URL(fn.call(connection, baseUrl));
+        return url.searchParams.get("token") ?? "";
       }
-      const url = new URL(fn.call(connection, `http://127.0.0.1:${port}`));
-      return url.searchParams.get("token") ?? "";
+      const fromEntry = readEntryUrlToken(baseUrl);
+      if (fromEntry.length > 0) return fromEntry;
+      if (proxyAuthSecret.length > 0) return "";
+      // desktop profile（Electron 壳）在 0.2.x 没有可供第三方读取的会话签发入口。
+      if (!warnedNoToken) {
+        warnedNoToken = true;
+        console.warn(
+          "dsh-web-auth: 宿主未提供 connection.authenticatedUrl —— 手机入口无法为浏览器换发会话 cookie（desktop 壳的授权是私有的，远程访问请改用 web profile）"
+        );
+      }
+      return "";
     } catch {
       return "";
     }
@@ -827,7 +897,7 @@ function apply(ctx, config) {
   // Only GET is rewritten: the Host's token branch requires GET, so a HEAD
   // carrying a token would be rejected where a HEAD without one may still be
   // served from the browser's existing cookie.
-  const withLaunchToken = (handler) => async (req, res) => {
+  const withLaunchToken = (handler) => async (req, res, ...rest) => {
     if (!isLoopbackPeer(req)) {
       const rawUrl = req.url || "/";
       const isIndexRequest = req.method === "GET" &&
@@ -837,7 +907,7 @@ function apply(ctx, config) {
         if (token.length > 0) req.url = `/?token=${encodeURIComponent(token)}`;
       }
     }
-    return handler(req, res);
+    return handler(req, res, ...rest);
   };
 
   // The shipped composition claims the fallback seat during its own bundle
@@ -857,7 +927,7 @@ function apply(ctx, config) {
   webServer.register = (route) => {
     if (isApiRoute(route) && typeof route.handler === "function") {
       const original = route.handler;
-      route.handler = (req, res) => authorizeHttp(req, res, original);
+      route.handler = (req, res, ...rest) => authorizeHttp(req, res, original, ...rest);
       httpWrapped.push([route, original]);
     }
     if (route && route.path === "/plugins" && typeof route.handler === "function" && !httpWrapped.some(([r]) => r === route)) {
@@ -870,7 +940,7 @@ function apply(ctx, config) {
   webServer.registerUpgrade = (route) => {
     if (route && typeof route.handler === "function") {
       const original = route.handler;
-      route.handler = (req, socket, head) => authorizeUpgrade(req, socket, head, original);
+      route.handler = (req, socket, head, ...rest) => authorizeUpgrade(req, socket, head, original, ...rest);
       upgradeWrapped.push([route, original]);
     }
     return origRegisterUpgrade(route);
@@ -881,7 +951,7 @@ function apply(ctx, config) {
   const apiEntry = webServer.prefixes.get("/api");
   if (apiEntry !== void 0 && typeof apiEntry.handler === "function") {
     const original = apiEntry.handler;
-    apiEntry.handler = (req, res) => authorizeHttp(req, res, original);
+    apiEntry.handler = (req, res, ...rest) => authorizeHttp(req, res, original, ...rest);
     httpWrapped.push([apiEntry, original]);
   }
 
@@ -897,12 +967,32 @@ function apply(ctx, config) {
         if (!isApiRoute(route) || typeof route.handler !== "function") continue;
         if (httpWrapped.some(([wrapped]) => wrapped === route)) continue;
         const original = route.handler;
-        route.handler = (req, res) => authorizeHttp(req, res, original);
+        route.handler = (req, res, ...rest) => authorizeHttp(req, res, original, ...rest);
         httpWrapped.push([route, original]);
       }
     }
   };
   sweepApiRoutes();
+
+  // dsh 0.3.0+ 的 WebServer 在进入 handler 前按路由 auth 规则做准入（默认 required）。
+  // 将 /api/auth/* 显式注册为独立 exact 路由：status/login/logout 声明 anonymous（仍受
+  // 宿主来源检查与插件内部密码门约束），password/sessions/revoke 声明 required。
+  const AUTH_ROUTES = [
+    { path: "/api/auth/status", auth: "anonymous" },
+    { path: "/api/auth/login", auth: "anonymous" },
+    { path: "/api/auth/logout", auth: "anonymous" },
+    { path: "/api/auth/password", auth: "required" },
+    { path: "/api/auth/sessions", auth: "required" },
+    { path: "/api/auth/sessions/revoke", auth: "required" }
+  ];
+  for (const spec of AUTH_ROUTES) {
+    ctx.effect(() => origRegister({
+      kind: "exact",
+      path: spec.path,
+      auth: spec.auth,
+      handler: handleAuth
+    }), `dsh-web-auth: ${spec.path} route`);
+  }
 
   // Serve a patched dsh-client-connection bundle whose client-side
   // isLoopbackHostname also recognizes the deployment's LAN/Tailscale hosts,
@@ -920,7 +1010,7 @@ function apply(ctx, config) {
     });
     res.end(raw);
   };
-  const wrapPluginsHandler = (original) => async (req, res) => {
+  const wrapPluginsHandler = (original) => async (req, res, ...rest) => {
     // Only the connection bundle needs a content rewrite; every other
     // /plugins response (and the rewritten one) passes through untouched.
     //
@@ -948,10 +1038,10 @@ function apply(ctx, config) {
     // that string occurs (verified against the composed bundle).
     const isSingleConnection = pathname === `/plugins/${CONNECTION_CLIENT_ID}/client.js`;
     const isCombo = pathname === "/plugins/";
-    if (!isSingleConnection && !isCombo) return original(req, res);
+    if (!isSingleConnection && !isCombo) return original(req, res, ...rest);
 
     const hostnames = resolveLanHostnames();
-    if (hostnames.length === 0) return original(req, res);
+    if (hostnames.length === 0) return original(req, res, ...rest);
 
     if (isSingleConnection) {
       const mod = ctx.get("clientModules");
@@ -1003,7 +1093,7 @@ function apply(ctx, config) {
       writeHead(status, headers);
       return end(body, undefined, cb);
     };
-    return original(req, res);
+    return original(req, res, ...rest);
   };
   const pluginsEntry = webServer.prefixes.get("/plugins");
   if (pluginsEntry !== void 0 && typeof pluginsEntry.handler === "function" && !httpWrapped.some(([r]) => r === pluginsEntry)) {
@@ -1022,11 +1112,10 @@ function apply(ctx, config) {
   // 代理把 Host/Origin 改写成上游回环后转发，并在页面注入移动端布局与
   // `__DSH_TRANSPORT__.ownsHost`（客户端据此判定设置可写）。密码沿用本插件
   // 的 resolvePassword()：改密码文件即时生效，旧 cookie 随之失效。
-  const mobileOptions = cfg.mobile !== null && typeof cfg.mobile === "object" ? cfg.mobile : {};
   // 自建窄屏布局（抽屉侧栏、两级设置、单列网格）默认开；官方 0.2.2 自带窄屏适配后，
   // 配 `narrowLayout: false` 即可整段退役，手机入口代理与密码认证不受影响。
   const narrowLayout = mobileOptions.narrowLayout !== false;
-  if (mobileOptions.enabled !== false) {
+  if (mobileEnabled) {
     const mobileHost = typeof mobileOptions.host === "string" && mobileOptions.host !== "" ? mobileOptions.host : "0.0.0.0";
     const mobilePort = Number.isInteger(mobileOptions.port) && mobileOptions.port > 0 && mobileOptions.port <= 65535 ? mobileOptions.port : 3081;
     ctx.effect(() => webServer.tapIndex((html) => injectMobileHead(html, narrowLayout)), "dsh-web-auth: mobile head");
@@ -1043,16 +1132,8 @@ function apply(ctx, config) {
       },
       password: () => resolvePassword().password ?? "",
       secretFile: join(defaultConfigDir(), ".dsh-mobile-secret"),
-      launchToken: () => {
-        try {
-          const connection = ctx.get("connection");
-          if (connection === undefined || typeof connection.authenticatedUrl !== "function") return "";
-          const url = new URL(connection.authenticatedUrl(`http://127.0.0.1:${String(webServer.port || port)}`));
-          return url.searchParams.get("token") ?? "";
-        } catch {
-          return "";
-        }
-      },
+      upstreamAuthHeader: () => (proxyAuthSecret.length > 0 ? { name: PROXY_AUTH_HEADER, value: proxyAuthSecret } : null),
+      launchToken: () => launchToken(),
       // 手机代理拿不到宿主的 requestRejection 时会退回「有 cookie 就不补 token」的
       // 旧判断，浏览器一旦存过失灵 cookie 就卡在 401。所以把宿主谓词透进去。
       requestRejection: (request) => {
@@ -1088,6 +1169,7 @@ function apply(ctx, config) {
   ctx.effect(() => webServer.register({
     kind: "exact",
     path: SETTINGS_DOCUMENT_ROUTE,
+    auth: "required",
     handler: async (req, res) => {
       const settings = ctx.get("settings");
       if (settings === void 0) {
@@ -1126,6 +1208,7 @@ function apply(ctx, config) {
   ctx.effect(() => webServer.register({
     kind: "exact",
     path: `${SETTINGS_DOCUMENT_ROUTE}/write`,
+    auth: "required",
     handler: async (req, res) => {
       const settings = ctx.get("settings");
       if (settings === void 0) {
@@ -1248,6 +1331,7 @@ function apply(ctx, config) {
   ctx.effect(() => webServer.register({
     kind: "exact",
     path: BIND_ROUTE,
+    auth: "required",
     handler: async (req, res) => {
       const found = findWebserverEntry();
       const boundHost = typeof webServer.host === "string" ? webServer.host : null;
@@ -1431,6 +1515,7 @@ function apply(ctx, config) {
   ctx.effect(() => webServer.register({
     kind: "exact",
     path: ACCESS_ROUTE,
+    auth: "required",
     handler: async (req, res) => {
       const found = findEntryById("web-auth");
       if (req.method === "GET") {
