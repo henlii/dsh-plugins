@@ -34,6 +34,11 @@ const harness = [
   extractFunction("compareVersions"),
   extractFunction("buildVersionList"),
   extractFunction("resolveRequestedVersion"),
+  extractFunction("parseLooseVersion"),
+  extractFunction("compareTuples"),
+  extractFunction("satisfiesNodeComparator"),
+  extractFunction("nodeVersionSatisfies"),
+  extractFunction("nodeVersionRefusal"),
   extractFunction("buildInstallCommand"),
   extractFunction("classifyInstall"),
   extractFunction("managerGlobalNodeModules"),
@@ -60,11 +65,11 @@ const harness = [
   "const sep = '/'",
   "function queryManagerPrefix(m) { const t = globalThis.__testPrefix; return t && typeof t[m] === 'string' ? t[m] : null }",
   "const join = (...parts) => parts.join('/').replace(/\\/+/g, '/')",
-  "export { parseVersion, isCanonicalVersion, compareVersions, buildVersionList, resolveRequestedVersion, buildInstallCommand, classifyInstall, managerOwns, retireLeftovers, updateRefusal, localRefs, verifyInstallTree, globalRootIn, buildStagedCommand, swapStagedTree };"
+  "export { parseVersion, isCanonicalVersion, compareVersions, buildVersionList, resolveRequestedVersion, nodeVersionSatisfies, nodeVersionRefusal, buildInstallCommand, classifyInstall, managerOwns, retireLeftovers, updateRefusal, localRefs, verifyInstallTree, globalRootIn, buildStagedCommand, swapStagedTree };"
 ].join("\n");
 
 const module = await import(`data:text/javascript,${encodeURIComponent(harness)}`);
-const { compareVersions, isCanonicalVersion, buildVersionList, resolveRequestedVersion, buildInstallCommand, classifyInstall, managerOwns, retireLeftovers, updateRefusal, localRefs, verifyInstallTree, globalRootIn, buildStagedCommand, swapStagedTree } = module;
+const { compareVersions, isCanonicalVersion, buildVersionList, resolveRequestedVersion, nodeVersionSatisfies, nodeVersionRefusal, buildInstallCommand, classifyInstall, managerOwns, retireLeftovers, updateRefusal, localRefs, verifyInstallTree, globalRootIn, buildStagedCommand, swapStagedTree } = module;
 
 let passed = 0;
 function check(label, fn) {
@@ -832,6 +837,51 @@ check("a staged tree that is not there leaves the live tree alone", () => {
   } finally {
     rmSync(t.base, { recursive: true, force: true });
   }
+});
+
+console.log("nodeVersionSatisfies / nodeVersionRefusal");
+check("evaluates ^24.22.3 || >=26.13.1 accurately", () => {
+  const range = "^24.22.3 || >=26.13.1";
+  assert.equal(nodeVersionSatisfies("24.18.0", range), false);
+  assert.equal(nodeVersionSatisfies("24.22.2", range), false);
+  assert.equal(nodeVersionSatisfies("24.22.3", range), true);
+  assert.equal(nodeVersionSatisfies("24.25.0", range), true);
+  assert.equal(nodeVersionSatisfies("25.0.0", range), false);
+  assert.equal(nodeVersionSatisfies("26.13.0", range), false);
+  assert.equal(nodeVersionSatisfies("26.13.1", range), true);
+  assert.equal(nodeVersionSatisfies("27.0.0", range), true);
+});
+check("evaluates >=, ~, compound, partial, x-range and mixed unknown OR ranges", () => {
+  assert.equal(nodeVersionSatisfies("24.8.9", ">=24.9.0"), false);
+  assert.equal(nodeVersionSatisfies("24.9.0", ">=24.9.0"), true);
+  assert.equal(nodeVersionSatisfies("24.9.0", ">= 24.9.0"), true);
+  assert.equal(nodeVersionSatisfies("24.22.9", "~24.22.3"), true);
+  assert.equal(nodeVersionSatisfies("24.23.0", "~24.22.3"), false);
+  assert.equal(nodeVersionSatisfies("24.22.3", ">=24.22.3 <25.0.0"), true);
+  assert.equal(nodeVersionSatisfies("25.0.0", ">=24.22.3 <25.0.0"), false);
+  // Partial versions: <=24 means <25.0.0, >24 means >=25.0.0.
+  assert.equal(nodeVersionSatisfies("24.18.0", "<=24"), true);
+  assert.equal(nodeVersionSatisfies("25.0.0", "<=24"), false);
+  assert.equal(nodeVersionSatisfies("24.18.0", ">24"), false);
+  assert.equal(nodeVersionSatisfies("25.0.0", ">24"), true);
+  assert.equal(nodeVersionSatisfies("24.9.5", "<=24.9"), true);
+  assert.equal(nodeVersionSatisfies("24.10.0", "<=24.9"), false);
+  assert.equal(nodeVersionSatisfies("24.9.5", ">24.9"), false);
+  assert.equal(nodeVersionSatisfies("24.10.0", ">24.9"), true);
+  // x-range and fail-open on mixed unknown OR clauses.
+  assert.equal(nodeVersionSatisfies("24.18.0", "24.x || >=26.13.1"), true);
+  assert.equal(nodeVersionSatisfies("25.1.0", "24.x || >=26.13.1"), false);
+  assert.equal(nodeVersionSatisfies("24.18.0", "24.0.0 - 24.25.0 || >=99.0.0"), true);
+  assert.equal(nodeVersionSatisfies("24.18.0", ""), true);
+  assert.equal(nodeVersionSatisfies("24.18.0", null), true);
+});
+check("nodeVersionRefusal returns actionable error when Node is too old", () => {
+  const msg = nodeVersionRefusal("0.3.0-rc.1", "^24.22.3 || >=26.13.1", "24.18.0");
+  assert.match(String(msg), /0\.3\.0-rc\.1/);
+  assert.match(String(msg), /24\.22\.3/);
+  assert.match(String(msg), /24\.18\.0/);
+  assert.equal(nodeVersionRefusal("0.3.0-rc.1", "^24.22.3 || >=26.13.1", "24.22.3"), null);
+  assert.equal(nodeVersionRefusal("0.2.2-rc.5", null, "24.18.0"), null);
 });
 
 console.log(`\n${String(passed)} 项检查全部通过`);

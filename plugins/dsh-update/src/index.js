@@ -647,7 +647,7 @@ async function checkRegistry() {
     Accept: "application/vnd.npm.install-v1+json, application/json"
   });
   if (!res.ok || res.json === null) {
-    return { ok: false, source: base, error: res.error || "empty response", tags: {}, versions: [], times: {} };
+    return { ok: false, source: base, error: res.error || "empty response", tags: {}, versions: [], times: {}, nodeEngines: {} };
   }
   const tags = {};
   const rawTags = res.json["dist-tags"];
@@ -664,8 +664,19 @@ async function checkRegistry() {
     }
   }
   const rawVersions = res.json.versions;
-  const versions = rawVersions !== null && typeof rawVersions === "object" ? Object.keys(rawVersions) : [];
-  return { ok: true, source: base, error: null, tags, versions, times };
+  if (rawVersions !== null && typeof rawVersions === "object") {
+    const nodeEngines = {};
+    for (const [version, meta] of Object.entries(rawVersions)) {
+      const nodeRange = meta !== null && typeof meta === "object" && meta.engines !== null && typeof meta.engines === "object"
+        ? meta.engines.node
+        : null;
+      if (typeof nodeRange === "string" && nodeRange.trim().length > 0) {
+        nodeEngines[version] = nodeRange.trim();
+      }
+    }
+    return { ok: true, source: base, error: null, tags, versions: Object.keys(rawVersions), times, nodeEngines };
+  }
+  return { ok: true, source: base, error: null, tags, versions: [], times, nodeEngines: {} };
 }
 
 // GitHub release tags are the second, independent source: they expose tags the
@@ -737,18 +748,22 @@ function buildVersionList(registry, github) {
   const ensure = (version) => {
     let row = byVersion.get(version);
     if (row === void 0) {
-      row = { version, at: null, prerelease: parseVersion(version) !== null && parseVersion(version).pre !== null, tags: [], notes: null, url: null, onRegistry: false, onGithub: false };
+      row = { version, at: null, prerelease: parseVersion(version) !== null && parseVersion(version).pre !== null, tags: [], notes: null, url: null, onRegistry: false, onGithub: false, nodeEngine: null };
       byVersion.set(version, row);
     }
     return row;
   };
 
   if (registry.ok) {
+    const nodeEngines = registry.nodeEngines !== null && typeof registry.nodeEngines === "object" ? registry.nodeEngines : {};
     for (const version of registry.versions) {
       if (!isCanonicalVersion(version)) continue;
       const row = ensure(version);
       row.onRegistry = true;
       row.at = registry.times[version] || row.at;
+      if (typeof nodeEngines[version] === "string" && nodeEngines[version].length > 0) {
+        row.nodeEngine = nodeEngines[version];
+      }
     }
     for (const [tag, version] of Object.entries(registry.tags)) {
       if (!isCanonicalVersion(version)) continue;
@@ -810,6 +825,110 @@ function resolveRequestedVersion(requested, data) {
     return { ok: false, error: `源里没有 ${bare} 这个版本（可用版本见列表）` };
   }
   return { ok: true, version: bare, via: "version" };
+}
+
+// Parse a numeric semver tuple from full (`24.22.3`), partial (`24.9`, `24`),
+// or x-range (`24.x`, `24.22.*`) expressions used in `engines.node`.
+function parseLooseVersion(raw) {
+  const cleaned = String(raw || "").trim().replace(/(?:\.[xX*])+$/, "");
+  const m = /^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:[-+].*)?$/.exec(cleaned);
+  if (m === null) return null;
+  return {
+    major: Number(m[1]),
+    minor: m[2] !== void 0 ? Number(m[2]) : 0,
+    patch: m[3] !== void 0 ? Number(m[3]) : 0,
+    hasMinor: m[2] !== void 0,
+    hasPatch: m[3] !== void 0
+  };
+}
+
+function compareTuples(a, b) {
+  if (a.major !== b.major) return a.major > b.major ? 1 : -1;
+  if (a.minor !== b.minor) return a.minor > b.minor ? 1 : -1;
+  if (a.patch !== b.patch) return a.patch > b.patch ? 1 : -1;
+  return 0;
+}
+
+function satisfiesNodeComparator(cur, token) {
+  if (token === "*" || token === "x" || token === "X") return true;
+  const m = /^(\^|~|>=|<=|>|<|=)?\s*(v?\d+(?:\.(?:\d+|[xX*])){0,2}(?:[-+][^\s]*)?)$/.exec(token);
+  if (m === null) return null;
+  const op = m[1] || "=";
+  const target = parseLooseVersion(m[2]);
+  if (target === null) return null;
+  const cmp = compareTuples(cur, target);
+  if (op === ">=") return cmp >= 0;
+  if (op === "<") return cmp < 0;
+  if (op === ">") {
+    if (!target.hasMinor) return cur.major > target.major;
+    if (!target.hasPatch) return cur.major > target.major || (cur.major === target.major && cur.minor > target.minor);
+    return cmp > 0;
+  }
+  if (op === "<=") {
+    if (!target.hasMinor) return cur.major <= target.major;
+    if (!target.hasPatch) return cur.major < target.major || (cur.major === target.major && cur.minor <= target.minor);
+    return cmp <= 0;
+  }
+  if (op === "=") {
+    if (!target.hasMinor) return cur.major === target.major;
+    if (!target.hasPatch) return cur.major === target.major && cur.minor === target.minor;
+    return cmp === 0;
+  }
+  if (op === "^") {
+    if (cmp < 0) return false;
+    if (target.major > 0) return cur.major === target.major;
+    if (target.minor > 0) return cur.major === 0 && cur.minor === target.minor;
+    return cur.major === 0 && cur.minor === 0 && cur.patch === target.patch;
+  }
+  if (op === "~") {
+    if (cmp < 0) return false;
+    if (!target.hasMinor) return cur.major === target.major;
+    return cur.major === target.major && cur.minor === target.minor;
+  }
+  return null;
+}
+
+// Check whether `currentNode` satisfies an npm `engines.node` range such as
+// `>=24.9.0` or `^24.22.3 || >=26.13.1`. Unknown syntax fails open (including
+// when mixed inside an OR chain) so an exotic upstream expression cannot block
+// a legitimate install.
+function nodeVersionSatisfies(currentNode, range) {
+  if (typeof range !== "string" || range.trim().length === 0) return true;
+  const cur = parseLooseVersion(currentNode);
+  if (cur === null) return true;
+  const clauses = range.split("||").map((part) => part.trim()).filter((part) => part.length > 0);
+  if (clauses.length === 0) return true;
+  let parsedAnyClause = false;
+  let hasUnknownClause = false;
+  for (const clause of clauses) {
+    // Normalize spaces after operators (`>= 24.9.0` → `>=24.9.0`).
+    const normalized = clause.replace(/(\^|~|>=|<=|>|<|=)\s+/g, "$1");
+    const tokens = normalized.split(/\s+/).filter((t) => t.length > 0);
+    if (tokens.length === 0) continue;
+    let clauseValid = true;
+    let clausePassed = true;
+    for (const token of tokens) {
+      const verdict = satisfiesNodeComparator(cur, token);
+      if (verdict === null) {
+        clauseValid = false;
+        break;
+      }
+      if (!verdict) clausePassed = false;
+    }
+    if (!clauseValid) {
+      hasUnknownClause = true;
+      continue;
+    }
+    parsedAnyClause = true;
+    if (clausePassed) return true;
+  }
+  return !parsedAnyClause || hasUnknownClause;
+}
+
+function nodeVersionRefusal(targetVersion, nodeEngine, currentNode = process.versions.node) {
+  if (typeof nodeEngine !== "string" || nodeEngine.trim().length === 0) return null;
+  if (nodeVersionSatisfies(currentNode, nodeEngine)) return null;
+  return `目标版本 v${targetVersion} 要求 Node.js ${nodeEngine}，当前运行的是 v${currentNode}；请先升级 Node.js 再更新 dsh，避免重启后服务无法启动。`;
 }
 
 // ── check state ──────────────────────────────────────────────────────────────
@@ -1505,6 +1624,7 @@ function apply(ctx, config) {
     return {
       ok: true,
       current: data.current,
+      nodeVersion: process.versions.node,
       installRoot: data.installRoot,
       prefix: data.prefix,
       // How this copy was installed and which tool will update it. The card shows
@@ -1557,6 +1677,7 @@ function apply(ctx, config) {
   ctx.effect(() => webServer.register({
     kind: "exact",
     path: `${ROUTE_PREFIX}/status`,
+    auth: "required",
     handler: async (req, res) => {
       if (req.method !== "GET") {
         sendJson(res, 405, { ok: false, error: "method not allowed" });
@@ -1583,6 +1704,7 @@ function apply(ctx, config) {
   ctx.effect(() => webServer.register({
     kind: "exact",
     path: `${ROUTE_PREFIX}/check`,
+    auth: "required",
     handler: async (req, res) => {
       if (req.method !== "POST") {
         sendJson(res, 405, { ok: false, error: "method not allowed" });
@@ -1609,6 +1731,7 @@ function apply(ctx, config) {
   ctx.effect(() => webServer.register({
     kind: "exact",
     path: `${ROUTE_PREFIX}/channel`,
+    auth: "required",
     handler: async (req, res) => {
       if (req.method !== "POST") {
         sendJson(res, 405, { ok: false, error: "method not allowed" });
@@ -1647,6 +1770,7 @@ function apply(ctx, config) {
   ctx.effect(() => webServer.register({
     kind: "exact",
     path: `${ROUTE_PREFIX}/versions`,
+    auth: "required",
     handler: async (req, res) => {
       if (req.method !== "GET") {
         sendJson(res, 405, { ok: false, error: "method not allowed" });
@@ -1691,6 +1815,7 @@ function apply(ctx, config) {
   ctx.effect(() => webServer.register({
     kind: "exact",
     path: `${ROUTE_PREFIX}/update`,
+    auth: "required",
     handler: async (req, res) => {
       if (req.method !== "POST") {
         sendJson(res, 405, { ok: false, error: "method not allowed" });
@@ -1732,6 +1857,7 @@ function apply(ctx, config) {
         const requested = typeof body.version === "string" ? body.version : "";
         let target;
         let via;
+        let targetNodeEngine = null;
         try {
           const data = await runCheck(true);
           const resolved = resolveRequestedVersion(requested.length > 0 ? requested : state.channel, data);
@@ -1741,8 +1867,15 @@ function apply(ctx, config) {
           }
           target = resolved.version;
           via = resolved.via;
+          const row = data.versions.find((item) => item.version === target);
+          targetNodeEngine = row !== void 0 && typeof row.nodeEngine === "string" ? row.nodeEngine : null;
         } catch (err) {
           sendJson(res, 502, { ok: false, error: `检查版本失败：${err && err.message ? err.message : String(err)}` });
+          return;
+        }
+        const nodeRefusal = nodeVersionRefusal(target, targetNodeEngine);
+        if (nodeRefusal !== null) {
+          sendJson(res, 409, { ok: false, error: nodeRefusal });
           return;
         }
         const install = dshInstall();
@@ -1873,6 +2006,7 @@ function apply(ctx, config) {
   ctx.effect(() => webServer.register({
     kind: "exact",
     path: `${ROUTE_PREFIX}/restart`,
+    auth: "required",
     handler: async (req, res) => {
       if (req.method !== "POST") {
         sendJson(res, 405, { ok: false, error: "method not allowed" });

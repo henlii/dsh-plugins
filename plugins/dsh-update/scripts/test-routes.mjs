@@ -39,7 +39,8 @@ const REGISTRY_VERSIONS = {
   "0.1.7-alpha.2": {},
   "0.1.7-rc.1": {},
   "0.1.7-rc.2": {},
-  "0.2.0-rc.1": {}
+  "0.2.0-rc.1": {},
+  "0.3.0-rc.1": { engines: { node: ">=99.0.0" } }
 };
 const GITHUB_RELEASES = [
   { tag_name: "dsh-v0.2.0-rc.1", name: "0.2.0-rc.1", html_url: "https://example.test/0.2.0-rc.1", published_at: "2026-09-28T12:34:03Z", body: "next notes", prerelease: true },
@@ -170,7 +171,7 @@ await check("GET /status answers with the merged version list", async () => {
   assert.equal(json.channels.latest.version, "0.1.7-rc.2");
   assert.equal(json.channels.next.version, "0.2.0-rc.1");
   assert.ok(Array.isArray(json.versions));
-  assert.deepEqual(json.versions.map((row) => row.version), ["0.2.0-rc.1", "0.1.7-rc.2", "0.1.7-rc.1", "0.1.7-alpha.2", "0.1.7-alpha.1", "0.1.6-alpha.1"]);
+  assert.deepEqual(json.versions.map((row) => row.version), ["0.3.0-rc.1", "0.2.0-rc.1", "0.1.7-rc.2", "0.1.7-rc.1", "0.1.7-alpha.2", "0.1.7-alpha.1", "0.1.6-alpha.1"]);
   assert.equal(json.sources.registry.ok, true);
   assert.equal(json.sources.github.ok, true);
   // Running under the same node as the test harness, the install lookup resolves
@@ -330,7 +331,7 @@ await check("?q filters by version substring", async () => {
 
 await check("?q matches channel tags too", async () => {
   const { json } = await call("/api/dsh-update/versions?q=rc");
-  assert.deepEqual(json.versions.map((row) => row.version), ["0.2.0-rc.1", "0.1.7-rc.2", "0.1.7-rc.1"]);
+  assert.deepEqual(json.versions.map((row) => row.version), ["0.3.0-rc.1", "0.2.0-rc.1", "0.1.7-rc.2", "0.1.7-rc.1"]);
 });
 
 await check("a query with no match returns an empty list, not an error", async () => {
@@ -355,6 +356,19 @@ await check("refuses an unknown version before npm is invoked", async () => {
   assert.match(json.error, /9\.9\.9/);
   // Only the fresh version check should have hit the network — no npm spawn.
   assert.ok(fetchCalls.length >= before);
+});
+
+await check("refuses a version whose engines.node is newer than current Node", async () => {
+  const { status, json } = await call("/api/dsh-update/update", { method: "POST", body: JSON.stringify({ version: "0.3.0-rc.1" }) });
+  assert.equal(status, 409);
+  assert.match(json.error, /Node\.js/);
+  assert.match(json.error, /99\.0\.0/);
+});
+
+await check("registers all routes with auth: required for dsh 0.3.0+", async () => {
+  for (const [path, route] of routes) {
+    assert.equal(route.auth, "required", `${path} must declare auth: required`);
+  }
 });
 
 await check("refuses a malformed body", async () => {
