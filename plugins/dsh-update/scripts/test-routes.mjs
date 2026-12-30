@@ -414,9 +414,88 @@ await check("rejects an unknown channel", async () => {
 });
 
 console.log("background check");
+await check("does not require legacy timer in top-level inject", async () => {
+  assert.deepEqual(plugin.inject, ["webServer"]);
+});
 await check("autoCheck registers one interval", async () => {
   assert.equal(intervals.length, 1);
   assert.equal(intervals[0].ms, 30 * 60 * 1000);
+});
+await check("autoCheck uses std:timer on 0.4.0+ and falls back when timer is absent", async () => {
+  const stdIntervals = [];
+  let stdDisposed = false;
+  const stdDisposers = [];
+  const ctxStd = {
+    get(svc) {
+      if (svc === "webServer") return { port: 1, register() { return () => {}; } };
+      if (svc === "std:timer") return { interval(fn, ms) { stdIntervals.push({ fn, ms }); return () => { stdDisposed = true; }; } };
+      return void 0;
+    },
+    effect(fn) {
+      const off = fn();
+      if (typeof off === "function") stdDisposers.push(off);
+      return () => { if (typeof off === "function") off(); };
+    },
+    logger: { info() {}, warn() {} }
+  };
+  plugin.apply(ctxStd, { channel: "latest", autoCheck: true });
+  assert.equal(stdIntervals.length, 1);
+  assert.equal(stdIntervals[0].ms, 30 * 60 * 1000);
+  for (const off of stdDisposers) off();
+  assert.equal(stdDisposed, true, "dispose 应释放 std:timer interval");
+
+  // 旧版 ctx.get("timer") 路径。
+  const legacyIntervals = [];
+  let legacyDisposed = false;
+  const legacyDisposers = [];
+  const ctxLegacyTimer = {
+    get(svc) {
+      if (svc === "webServer") return { port: 1, register() { return () => {}; } };
+      if (svc === "timer") return { interval(fn, ms) { legacyIntervals.push({ fn, ms }); return () => { legacyDisposed = true; }; } };
+      return void 0;
+    },
+    effect(fn) {
+      const off = fn();
+      if (typeof off === "function") legacyDisposers.push(off);
+      return () => { if (typeof off === "function") off(); };
+    },
+    logger: { info() {}, warn() {} }
+  };
+  plugin.apply(ctxLegacyTimer, { channel: "latest", autoCheck: true });
+  assert.equal(legacyIntervals.length, 1);
+  for (const off of legacyDisposers) off();
+  assert.equal(legacyDisposed, true, "dispose 应释放 timer interval");
+
+  // 无 timer / std:timer 时使用原生 setInterval，且 dispose 时调用 clearInterval。
+  const origSetInterval = globalThis.setInterval;
+  const origClearInterval = globalThis.clearInterval;
+  let setCount = 0;
+  let clearCount = 0;
+  const fakeHandle = { unref() {} };
+  globalThis.setInterval = () => { setCount += 1; return fakeHandle; };
+  globalThis.clearInterval = (h) => { if (h === fakeHandle) clearCount += 1; };
+  try {
+    const noTimerDisposers = [];
+    const ctxNoTimer = {
+      get(svc) {
+        if (svc === "webServer") return { port: 1, register() { return () => {}; } };
+        return void 0;
+      },
+      effect(fn) {
+        const off = fn();
+        if (typeof off === "function") noTimerDisposers.push(off);
+        return () => { if (typeof off === "function") off(); };
+      },
+      logger: { info() {}, warn() {} }
+    };
+    plugin.apply(ctxNoTimer, { channel: "latest", autoCheck: true });
+    assert.equal(setCount, 1, "缺失宿主定时器时应回退到原生 setInterval");
+    for (const off of noTimerDisposers) off();
+    assert.equal(clearCount, 1, "dispose 时应调用 clearInterval");
+  } finally {
+    globalThis.setInterval = origSetInterval;
+    globalThis.clearInterval = origClearInterval;
+  }
 });
 
 console.log(`\n${String(passed)} 项路由检查全部通过`);

@@ -44,7 +44,7 @@ import { dirname, join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const name = "dsh-update";
-const inject = ["webServer", "timer"];
+const inject = ["webServer"];
 
 const ROUTE_PREFIX = "/api/dsh-update";
 const PACKAGE_NAME = "@deepseek-ai/dsh";
@@ -2041,11 +2041,43 @@ function apply(ctx, config) {
   }), "dsh-update: restart route");
 
   if (autoCheck) {
-    ctx.timer.interval(() => {
+    const runPeriodicCheck = () => {
       runCheck(true).catch(() => {
         /* an unreachable source keeps the previous answer */
       });
-    }, AUTO_CHECK_MS);
+    };
+    // 0.4.0+ 将 timer 迁到 std:timer，0.2.x/0.3.x 为 timer；未就绪或不可用时退回原生 unref 定时器。
+    const hasInterval = (svc) => svc !== void 0 && svc !== null && typeof svc.interval === "function";
+    let timerService = null;
+    for (const candidate of [ctx.get("std:timer"), ctx.get("timer")]) {
+      if (hasInterval(candidate)) {
+        timerService = candidate;
+        break;
+      }
+    }
+    if (timerService === null) {
+      try {
+        if (hasInterval(ctx.timer)) timerService = ctx.timer;
+      } catch {
+        /* strict inject 宿主未声明 timer 时忽略 */
+      }
+    }
+    let scheduled = false;
+    if (timerService !== null) {
+      try {
+        ctx.effect(() => timerService.interval(runPeriodicCheck, AUTO_CHECK_MS), "dsh-update: autoCheck timer");
+        scheduled = true;
+      } catch {
+        /* 宿主定时器调用异常时退回原生定时器 */
+      }
+    }
+    if (!scheduled) {
+      const handle = setInterval(runPeriodicCheck, AUTO_CHECK_MS);
+      if (typeof handle.unref === "function") handle.unref();
+      ctx.effect(() => () => {
+        clearInterval(handle);
+      }, "dsh-update: autoCheck fallback timer");
+    }
   }
 }
 
