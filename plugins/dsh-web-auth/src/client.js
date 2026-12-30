@@ -1069,9 +1069,17 @@ window.__ModuleLoader__.load({
 			// `open-document` at a lower priority wins the cell (SlotCore picks the
 			// first live entry per id in priority order), so the remote page gets a
 			// working viewer instead of the native-opener RPC that fails headless.
-			ctx.inject(["configForms", "remote", "remote.settings"], (settingsCtx) => {
+			// 0.4.0+ 使用冒号键名 `remote:settings`，0.2.x/0.3.x 使用 `remote.settings`。
+			let docActionRegistered = false;
+			const registerDocAction = (settingsCtx, serviceKey) => {
+				if (docActionRegistered) return;
+				const remoteSettings = (typeof settingsCtx.get === "function" ? settingsCtx.get(serviceKey) : void 0)
+					?? (settingsCtx.remote ? settingsCtx.remote.settings : void 0);
+				if (!settingsCtx.configForms || !remoteSettings || typeof remoteSettings.openSettingsDocument !== "function" || !settingsCtx.slots) return;
+				docActionRegistered = true;
+				settingsCtx.effect(() => () => { docActionRegistered = false; }, "dsh-web-auth: settings-document guard");
 				const describe = settingsCtx.configForms.describe();
-				const openNative = () => settingsCtx.remote.settings.openSettingsDocument();
+				const openNative = () => remoteSettings.openSettingsDocument();
 				settingsCtx.slots.inject("settings.action", () => settingsCtx.slots.register(
 					{
 						name: "settings.action",
@@ -1081,7 +1089,9 @@ window.__ModuleLoader__.load({
 					},
 					(props) => react.createElement(SettingsDocumentAction, props)
 				));
-			});
+			};
+			ctx.inject(["configForms", "remote", "remote:settings"], (settingsCtx) => registerDocAction(settingsCtx, "remote:settings"));
+			ctx.inject(["configForms", "remote", "remote.settings"], (settingsCtx) => registerDocAction(settingsCtx, "remote.settings"));
 
 			ctx.effect(() => () => {
 				overlay.remove();

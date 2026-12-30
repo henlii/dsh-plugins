@@ -38,7 +38,7 @@ import { withFileLock, writeFileAtomic } from "@deepseek-ai/dsh-atomic-write";
 import { createMobileProxy } from "./proxy.js";
 
 const name = "dsh-web-auth";
-const inject = ["webServer", "timer"];
+const inject = ["webServer"];
 const SETTINGS_DOCUMENT_ROUTE = "/api/dsh-web-auth/settings-document";
 const COOKIE_NAME = "dsh_web_auth";
 const AUTH_PREFIX = "/api/auth/";
@@ -769,39 +769,46 @@ function apply(ctx, config) {
     return bound.length > 0 && peer === bound;
   };
 
-  // dsh 0.3.0+ 提供 connection.authentication 标准化鉴权注册表。本插件的手机代理
-  // 在通过密码门后，向本机上游转发时携带进程内随机密钥头，由这里直接签发
-  // owner 身份 Peer，Web 与桌面端均可直通，不再依赖 token 交换。0.2.x 宿主没有
-  // 该服务，inject 回调不会触发，代理自动退回原有的启动 token 换 cookie 逻辑。
+  // dsh 0.3.0+ 提供 connection.authentication（0.4.0+ 规范键名为 connection:authentication）
+  // 标准化鉴权注册表。本插件的手机代理在通过密码门后，向本机上游转发时携带进程内随机密钥头，
+  // 由这里直接签发 owner 身份 Peer，Web 与桌面端均可直通，不再依赖 token 交换。0.2.x 宿主
+  // 没有该服务，inject 回调不会触发，代理自动退回原有的启动 token 换 cookie 逻辑。
   let proxyAuthSecret = "";
+  let proxyAuthRegistered = false;
+  const registerProxyAuth = (authCtx, serviceKey) => {
+    if (proxyAuthRegistered) return;
+    const conn = authCtx.get("connection");
+    const authRegistry = authCtx.get(serviceKey) ?? conn?.authentication;
+    if (conn === void 0 || typeof conn.createPeer !== "function") return;
+    if (authRegistry === void 0 || typeof authRegistry.register !== "function") return;
+    const secret = randomBytes(32).toString("hex");
+    const ownerPeer = conn.createPeer({ principal: { kind: "owner" } });
+    proxyAuthRegistered = true;
+    proxyAuthSecret = secret;
+    authCtx.effect(() => () => {
+      proxyAuthRegistered = false;
+      if (proxyAuthSecret === secret) proxyAuthSecret = "";
+      if (ownerPeer !== void 0 && typeof ownerPeer.dispose === "function") {
+        Promise.resolve(ownerPeer.dispose()).catch(() => {});
+      }
+    }, "dsh-web-auth: proxy owner peer");
+    authCtx.effect(() => authRegistry.register({
+      authenticate(request) {
+        if (!isLocalProxyPeer(request)) return void 0;
+        const headers = request && request.headers;
+        if (headers === void 0 || headers === null) return void 0;
+        const presented = typeof headers.get === "function"
+          ? headers.get(PROXY_AUTH_HEADER)
+          : headers[PROXY_AUTH_HEADER];
+        if (typeof presented !== "string" || presented.length === 0) return void 0;
+        return safeEqual(presented, secret) ? ownerPeer : void 0;
+      }
+    }), "dsh-web-auth: proxy authentication provider");
+  };
   if (mobileEnabled && typeof ctx.inject === "function") {
-    ctx.inject(["connection", "connection.authentication"], (authCtx) => {
-      const conn = authCtx.get("connection");
-      const authRegistry = authCtx.get("connection.authentication");
-      if (conn === void 0 || typeof conn.createPeer !== "function") return;
-      if (authRegistry === void 0 || typeof authRegistry.register !== "function") return;
-      const secret = randomBytes(32).toString("hex");
-      const ownerPeer = conn.createPeer({ principal: { kind: "owner" } });
-      proxyAuthSecret = secret;
-      authCtx.effect(() => () => {
-        if (proxyAuthSecret === secret) proxyAuthSecret = "";
-        if (ownerPeer !== void 0 && typeof ownerPeer.dispose === "function") {
-          Promise.resolve(ownerPeer.dispose()).catch(() => {});
-        }
-      }, "dsh-web-auth: proxy owner peer");
-      authCtx.effect(() => authRegistry.register({
-        authenticate(request) {
-          if (!isLocalProxyPeer(request)) return void 0;
-          const headers = request && request.headers;
-          if (headers === void 0 || headers === null) return void 0;
-          const presented = typeof headers.get === "function"
-            ? headers.get(PROXY_AUTH_HEADER)
-            : headers[PROXY_AUTH_HEADER];
-          if (typeof presented !== "string" || presented.length === 0) return void 0;
-          return safeEqual(presented, secret) ? ownerPeer : void 0;
-        }
-      }), "dsh-web-auth: proxy authentication provider");
-    });
+    // 0.4.0+ 使用冒号键名，0.3.x 使用点号键名；proxyAuthRegistered 防止 0.4.0 过渡兼容层下重复注册。
+    ctx.inject(["connection", "connection:authentication"], (authCtx) => registerProxyAuth(authCtx, "connection:authentication"));
+    ctx.inject(["connection", "connection.authentication"], (authCtx) => registerProxyAuth(authCtx, "connection.authentication"));
   }
 
   let warnedNoToken = false;
@@ -1564,21 +1571,23 @@ function apply(ctx, config) {
     }
   }), "dsh-web-auth: access route");
 
-  try {
-    ctx.interval(() => {
-      const now = Date.now();
-      let changed = false;
-      for (const [token, expiry] of tokens) {
-        if (expiry <= now) {
-          tokens.delete(token);
-          changed = true;
-        }
+  // 不强依赖 Cordis 的 timer / std:timer 服务键（0.4.0 改名后避免跨版本失活），
+  // 用原生 unref 定时器并在 fiber dispose 时清理。
+  const sweepTimer = setInterval(() => {
+    const now = Date.now();
+    let changed = false;
+    for (const [token, rec] of tokens) {
+      if (rec.expiry <= now) {
+        tokens.delete(token);
+        changed = true;
       }
-      if (changed) persistTokens();
-    }, 60000);
-  } catch {
-    /* token expiry is still enforced per-access; the sweep is best-effort */
-  }
+    }
+    if (changed) persistTokens();
+  }, 60000);
+  if (typeof sweepTimer.unref === "function") sweepTimer.unref();
+  ctx.effect(() => () => {
+    clearInterval(sweepTimer);
+  }, "dsh-web-auth: token sweep timer");
 
   ctx.effect(() => () => {
     for (const [route, original] of httpWrapped) {

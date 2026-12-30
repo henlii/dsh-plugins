@@ -144,8 +144,8 @@ const ctx = {
 };
 
 plugin.apply(ctx, { password: "s3cret", mobile: { enabled: false } });
+assert.deepEqual(plugin.inject, ["webServer"], "不应在顶层 inject 强依赖 timer（0.4.0 已迁至 std:timer）");
 assert.ok(EXACT.has("/api/dsh-web-auth/bind"), "bind 路由应已注册");
-assert.equal(intervals.length, 1, "token 清扫定时器应已挂上");
 
 // ── stub HTTP request/response ──────────────────────────────────────────────
 
@@ -566,11 +566,14 @@ const ctx030 = {
   get(name) {
     if (name === "webServer") return ws030;
     if (name === "connection") return conn030;
-    if (name === "connection.authentication") return authRegistry030;
+    if (name === "connection:authentication" || name === "connection.authentication") return authRegistry030;
     return void 0;
   },
   inject(deps, cb) {
-    if (deps.includes("connection") && deps.includes("connection.authentication")) cb(ctx030);
+    // 模拟 0.4.0 同时兼容冒号键与点号键的宿主，验证不会重复注册两个 provider。
+    if (deps.includes("connection") && (deps.includes("connection:authentication") || deps.includes("connection.authentication"))) {
+      cb(ctx030);
+    }
   },
   emit(_subject, event, _baseUrl, entries) {
     if (event === "webserver/entry-url" && Array.isArray(entries)) {
@@ -669,6 +672,47 @@ assert.equal(seenFallbackUrl, "/?token=from-entry-url", "fallback 应通过 webs
 for (const off of disposers030) off();
 assert.equal(peerDisposed, true, "dispose 应释放 ownerPeer");
 assert.equal(registeredProviders.length, 0, "dispose 应卸载鉴权提供方");
+
+// 纯 0.4.0 冒号键（无点号键、无 conn.authentication 属性）且 dispose 后可二次热重载注册。
+const colonProviders = [];
+let colonPeerCount = 0;
+const colonDisposers = [];
+const ctx040Colon = {
+  get(name) {
+    if (name === "webServer") return ws030;
+    if (name === "connection") return { createPeer(opts) { colonPeerCount += 1; return { id: `colon-${colonPeerCount}`, principal: opts.principal, dispose() {} }; } };
+    if (name === "connection:authentication") {
+      return {
+        register(provider) {
+          colonProviders.push(provider);
+          return () => {
+            const idx = colonProviders.indexOf(provider);
+            if (idx !== -1) colonProviders.splice(idx, 1);
+          };
+        }
+      };
+    }
+    return void 0;
+  },
+  inject(deps, cb) {
+    if (deps.includes("connection") && deps.includes("connection:authentication")) cb(ctx040Colon);
+  },
+  effect(fn) {
+    const off = fn();
+    if (typeof off === "function") colonDisposers.push(off);
+    return () => { if (typeof off === "function") off(); };
+  }
+};
+const colonPort1 = await freePort();
+plugin.apply(ctx040Colon, { password: "s3cret", mobile: { enabled: true, host: "127.0.0.1", port: colonPort1 } });
+assert.equal(colonProviders.length, 1, "纯 0.4.0 connection:authentication 键应注册 1 个 provider");
+for (const off of colonDisposers.splice(0)) off();
+assert.equal(colonProviders.length, 0, "dispose 后应卸载 provider");
+const colonPort2 = await freePort();
+plugin.apply(ctx040Colon, { password: "s3cret", mobile: { enabled: true, host: "127.0.0.1", port: colonPort2 } });
+assert.equal(colonProviders.length, 1, "dispose 后二次热重载应可重新注册 provider");
+for (const off of colonDisposers.splice(0)) off();
+
 stubUpstream030.closeAllConnections?.();
 await new Promise((resolve) => stubUpstream030.close(resolve));
 
